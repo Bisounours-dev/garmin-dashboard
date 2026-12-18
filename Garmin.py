@@ -152,6 +152,16 @@ def fmt_pace(p):
     return f"{m}:{s:02d}"
 
 
+def fmt_chrono(sec):
+    """Secondes -> '3:45', '42:18' ou '1:32:05'."""
+    if sec is None or pd.isna(sec) or np.isinf(sec) or sec <= 0:
+        return "—"
+    tot = int(round(float(sec)))
+    h, rem = divmod(tot, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m}:{s:02d}"
+
+
 def pace_ticks(series, step=0.25):
     s = pd.Series(series).dropna()
     if s.empty:
@@ -281,6 +291,17 @@ def _api_to_export(a):
     out["duration"] = (a.get("duration") or 0) * 1000         # s  -> ms
     out["avgHr"] = a.get("averageHR")
     out["maxHr"] = a.get("maxHR")
+    if out.get("avgRunCadence") is None and a.get("averageRunningCadenceInStepsPerMinute") is not None:
+        out["avgRunCadence"] = a.get("averageRunningCadenceInStepsPerMinute")
+    if out.get("avgStrideLength") is None and a.get("avgStrideLength") is not None:
+        out["avgStrideLength"] = a.get("avgStrideLength")
+    for _k_src, _k_dst in [("fastestSplit_1000", "fastestSplit_1000"),
+                           ("fastestSplit_5000", "fastestSplit_5000"),
+                           ("fastestSplit_10000", "fastestSplit_10000"),
+                           ("fastestSplit_21098", "fastestSplit_21098"),
+                           ("fastestSplit_42195", "fastestSplit_42195")]:
+        if _k_src in a and _k_dst not in out:
+            out[_k_dst] = a[_k_src]
     out.setdefault("trainingEffectLabel", None)
     return out
 
@@ -355,9 +376,14 @@ def sync_garmin(client, start, with_feel):
         for i, r in enumerate(runs_api):
             if r.get("directWorkoutFeel") is None and r.get("workoutFeel") is None:
                 try:
-                    s = (client.get_activity(r["activityId"]) or {}).get("summaryDTO", {})
+                    det = client.get_activity(r["activityId"]) or {}
+                    s = det.get("summaryDTO", {}) or {}
                     r["directWorkoutFeel"] = s.get("directWorkoutFeel")
                     r.setdefault("workoutRpe", s.get("directWorkoutRpe"))
+                    for _fk in ("fastestSplit_1000", "fastestSplit_5000", "fastestSplit_10000",
+                                "fastestSplit_21098", "fastestSplit_21097", "fastestSplit_42195"):
+                        if r.get(_fk) is None and (s.get(_fk) is not None or det.get(_fk) is not None):
+                            r[_fk] = s.get(_fk) if s.get(_fk) is not None else det.get(_fk)
                 except Exception:
                     pass
             bar.progress((i + 1) / len(runs_api), text=f"Ressentis… {i+1}/{len(runs_api)}")
@@ -479,6 +505,35 @@ def load_runs(json_path, mtime):
     df["Feel"] = feel.round(-1).where(feel.isna() | feel.between(0, 100))
     df["Feel"] = (df["Feel"] / 25).round() * 25          # cale sur 0/25/50/75/100
     df["Ressenti"] = df["Feel"].map(FEEL_NAME)
+
+    # --- Biomécanique : Cadence (ppm) & Longueur de foulée (m) ---
+    cad = pd.Series(np.nan, index=df.index)
+    for c in ("avgRunCadence", "averageRunningCadenceInStepsPerMinute",
+              "avgDoubleCadence", "runCadence", "avgCadence"):
+        if c in df.columns:
+            v = num(df, c).where(lambda s: s > 0)
+            # Certains exports Garmin stockent les cycles/min (~85) au lieu des pas/min (~170)
+            if v.notna().any() and v.median() < 120:
+                v = v * 2.0
+            cad = cad.fillna(v)
+    df["Cadence (ppm)"] = cad.where(cad.between(110, 240))
+
+    stride = pd.Series(np.nan, index=df.index)
+    for c in ("avgStrideLength", "strideLength", "averageStrideLength"):
+        if c in df.columns:
+            v = num(df, c).where(lambda s: s > 0)
+            # Conversion auto cm / mm -> mètres
+            med_s = v.median() if v.notna().any() else np.nan
+            if pd.notna(med_s):
+                if med_s > 500:       # millimètres (ex. 1150)
+                    v = v / 1000.0
+                elif med_s > 20:      # centimètres (ex. 115)
+                    v = v / 100.0
+            stride = stride.fillna(v)
+    # Secours : Vitesse (m/min) = Cadence (pas/min) × Foulée (m)
+    calc_stride = (df["Vitesse (km/h)"] * 1000.0 / 60.0) / df["Cadence (ppm)"]
+    stride = stride.fillna(calc_stride)
+    df["Foulée (m)"] = stride.where(stride.between(0.45, 2.50))
 
     return df[df["Distance (km)"] > 0.3].sort_values("Date").reset_index(drop=True)
 
@@ -633,6 +688,109 @@ def load_vo2_profile(data_dir, sig):
     return v[["Date", "VO2", "Champ"]].reset_index(drop=True), sorted(set(srcs))
 
 
+# --- Extraction des Records Personnels (1 km -> Marathon) ---
+PR_SPECS = [
+    ("1 km",     1.0,    1000,  ("fastestsplit_1000", "fastestsplit1000")),
+    ("5 km",     5.0,    5000,  ("fastestsplit_5000", "fastestsplit5000")),
+    ("10 km",    10.0,   10000, ("fastestsplit_10000", "fastestsplit10000")),
+    ("Semi",     21.0975, 21098, ("fastestsplit_21098", "fastestsplit_21097",
+                                  "fastestsplit21098", "fastestsplit21097",
+                                  "fastestsplit_21100", "fastestsplit_half")),
+    ("Marathon", 42.195, 42195, ("fastestsplit_42195", "fastestsplit42195",
+                                 "fastestsplit_42200", "fastestsplit_marathon")),
+]
+
+
+def extract_pr_history(df_all):
+    """Extrait pour chaque distance cible tous les chronos valides et la progression en escalier.
+
+    Utilise en priorité `fastestSplit_*` (s ou ms convertis automatiquement),
+    et complète par le temps équivalent sur la séance lorsque la distance courue >= distance cible.
+    """
+    col_map = {str(c).lower().replace(" ", ""): c for c in df_all.columns}
+    records = {}
+
+    for label, dist_km, dist_m, keys in PR_SPECS:
+        split_sec = pd.Series(np.nan, index=df_all.index, dtype=float)
+        found_col = None
+        for k in keys:
+            # recherche exacte ou par sous-chaîne contenant le métrage
+            c_match = col_map.get(k)
+            if c_match is None:
+                c_match = next((orig for low, orig in col_map.items()
+                                if "fastestsplit" in low and str(dist_m) in low), None)
+            if c_match is not None:
+                raw = num(df_all, c_match).where(lambda s: s > 0)
+                if raw.notna().any():
+                    # Détection auto de l'unité : secondes vs millisecondes
+                    # Un record réaliste a une allure comprise entre 2:00/km (120 s/km) et 15:00/km (900 s/km)
+                    med_per_km = float(raw.median()) / dist_km
+                    if med_per_km > 2000:          # millisecondes (ex. 240_000 ms/km)
+                        raw = raw / 1000.0
+                    elif med_per_km > 25000:       # centièmes / micro
+                        raw = raw / 10000.0
+                    # Filtre anti-aberrations GPS (< 2:10/km ou > 12:00/km)
+                    valid_mask = (raw / dist_km).between(130.0, 720.0)
+                    # Cohérence avec la distance de la séance (tolérance GPS de 3 %)
+                    dist_ok = df_all["Distance (km)"] >= (dist_km * 0.97)
+                    raw = raw.where(valid_mask & dist_ok)
+                    if raw.notna().any():
+                        split_sec = split_sec.fillna(raw)
+                        found_col = c_match
+
+        # Complément / secours : temps projeté sur les courses couvrant au moins la distance cible
+        # (sur une course >= dist_km, le meilleur passage sur dist_km est au plus égal au temps à l'allure moyenne)
+        cover_mask = df_all["Distance (km)"] >= (dist_km * 0.995)
+        est_sec = (df_all["Allure (min/km)"] * 60.0 * dist_km).where(cover_mask)
+        est_sec = est_sec.where((est_sec / dist_km).between(130.0, 720.0))
+
+        # Si fastestSplit est présent sur la séance, on prend le meilleur des deux ; sinon secours sur l'estimation
+        best_run_sec = pd.concat([split_sec, est_sec], axis=1).min(axis=1)
+        is_exact_split = split_sec.notna()
+
+        sub = pd.DataFrame({
+            "Date": df_all["Date"],
+            "sec": best_run_sec,
+            "exact": is_exact_split,
+            "run_km": df_all["Distance (km)"],
+            "bpm": df_all["BPM moyen"],
+        }).dropna(subset=["sec"]).sort_values("Date").reset_index(drop=True)
+
+        if sub.empty:
+            continue
+
+        # Construction de l'historique des records battus (strictement décroissant)
+        pr_rows = []
+        cur_best = np.inf
+        for _, row in sub.iterrows():
+            val = float(row["sec"])
+            if val < cur_best - 0.5:   # battu d'au moins 0.5 s
+                gain = (cur_best - val) if np.isfinite(cur_best) else np.nan
+                cur_best = val
+                pr_rows.append({
+                    "Date": row["Date"],
+                    "sec": val,
+                    "pace": (val / 60.0) / dist_km,
+                    "gain": gain,
+                    "exact": bool(row["exact"]),
+                    "run_km": float(row["run_km"]),
+                    "bpm": row["bpm"],
+                })
+        pr_df = pd.DataFrame(pr_rows)
+        records[label] = {
+            "dist_km": dist_km,
+            "source_col": found_col,
+            "attempts": sub,
+            "prs": pr_df,
+            "best_sec": float(pr_df["sec"].iloc[-1]),
+            "best_pace": float(pr_df["pace"].iloc[-1]),
+            "best_date": pr_df["Date"].iloc[-1],
+            "first_sec": float(pr_df["sec"].iloc[0]),
+            "n_broken": len(pr_df) - 1,
+        }
+    return records
+
+
 # --- Filtres ----------------------------------------------
 with st.sidebar:
     period = st.radio("Période", ["30 jours", "3 mois", "Tout"], index=2, horizontal=True)
@@ -710,9 +868,10 @@ kpi(r2[2], "Plus longue sortie 28 j", f'{cur["Distance (km)"].max():.1f}', "km",
     color="#94A3B8")
 
 st.write("")
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["  📈 Vue d'ensemble  ", "  ⚡ Performance  ",
-                                        "  🏋️ Charge & volume  ", "  😊 Ressenti  ",
-                                        "  🗂️ Séances  "])
+tab1, tab2, tab_rec, tab3, tab4, tab5 = st.tabs([
+    "  📈 Vue d'ensemble  ", "  ⚡ Performance  ", "  🏆 Records  ",
+    "  🏋️ Charge & volume  ", "  😊 Ressenti  ", "  🗂️ Séances  "
+])
 
 
 # ==========================================================
@@ -1085,7 +1244,462 @@ with tab2:
     fd.update_xaxes(title_text="Distance (km)")
     show(fd, 330)
 
-                
+    # ==========================================================
+    #  [AJOUT] Duo Cadence × Longueur de foulée selon l'allure
+    # ==========================================================
+    st.divider()
+    st.markdown("#### 👟 Biomécanique · Cadence × longueur de foulée selon l'allure")
+
+    bio = d.dropna(subset=["Cadence (ppm)", "Foulée (m)", "Allure (min/km)"]).copy()
+    # On retire les valeurs d'allure extrêmes (marche / pauses non coupées) pour garder une lecture nette
+    if len(bio) >= 5:
+        p_lo, p_hi = bio["Allure (min/km)"].quantile([0.01, 0.98])
+        bio = bio[bio["Allure (min/km)"].between(max(p_lo - 0.15, 2.2), min(p_hi + 0.25, 9.5))]
+
+    if len(bio) < 4:
+        st.info("Pas assez de données de cadence / longueur de foulée dans cet export Garmin "
+                "(champs `avgRunCadence` et `avgStrideLength`).")
+    else:
+        b1, b2, b3 = st.columns(3)
+        kpi(b1, "Cadence médiane", f"{bio['Cadence (ppm)'].median():.0f}", "ppm",
+            None, color=C["pace"])
+        kpi(b2, "Foulée médiane", f"{bio['Foulée (m)'].median():.2f}", "m",
+            None, color=C["dist"])
+        # Gain relatif entre le quart le plus lent et le quart le plus rapide
+        q_slow = bio[bio["Allure (min/km)"] >= bio["Allure (min/km)"].quantile(0.75)]
+        q_fast = bio[bio["Allure (min/km)"] <= bio["Allure (min/km)"].quantile(0.25)]
+        if len(q_slow) >= 2 and len(q_fast) >= 2:
+            d_cad = (q_fast["Cadence (ppm)"].mean() / q_slow["Cadence (ppm)"].mean() - 1) * 100
+            d_str = (q_fast["Foulée (m)"].mean() / q_slow["Foulée (m)"].mean() - 1) * 100
+            tot_gain = max(abs(d_cad) + abs(d_str), 1e-6)
+            part_str = abs(d_str) / tot_gain * 100
+            style_lbl = ("Foulée dominante" if part_str > 62
+                         else "Cadence dominante" if part_str < 38
+                         else "Équilibré foulée / cadence")
+            kpi(b3, "Levier d'accélération", f"{d_str:+.0f}% foulée",
+                f"· {d_cad:+.0f}% cad. ({style_lbl})", None, color=C["eff"])
+        else:
+            kpi(b3, "Séances analysées", f"{len(bio)}", "runs", None, color=C["eff"])
+        st.write("")
+
+        # Découpage en tranches d'allure de 15 s/km (du plus lent à gauche vers le plus rapide à droite)
+        STEP_P = 0.25   # 15 secondes
+        p_min_b = np.floor(bio["Allure (min/km)"].min() / STEP_P) * STEP_P
+        p_max_b = np.ceil(bio["Allure (min/km)"].max() / STEP_P) * STEP_P + 1e-9
+        bins_p = np.arange(p_min_b, p_max_b + STEP_P, STEP_P)
+        bio["p_bin"] = pd.cut(bio["Allure (min/km)"], bins=bins_p, right=False)
+        grp_b = (bio.groupby("p_bin", observed=True)
+                    .agg(pace=("Allure (min/km)", "mean"),
+                         cad=("Cadence (ppm)", "mean"),
+                         cad_sd=("Cadence (ppm)", "std"),
+                         stride=("Foulée (m)", "mean"),
+                         n=("Cadence (ppm)", "size"))
+                    .reset_index())
+        # Tranches ayant au moins 2 séances pour une courbe de tendance propre (ou 1 si peu de séances)
+        min_n = 2 if len(bio) >= 12 else 1
+        grp_b = grp_b[grp_b["n"] >= min_n].sort_values("pace", ascending=False)
+
+        fbio = make_subplots(specs=[[{"secondary_y": True}]])
+
+        # Nuages de points en arrière-plan (séances individuelles)
+        cd_bio = np.stack([
+            bio["Date"].dt.strftime("%d/%m/%Y"),
+            bio["Allure txt"],
+            bio["Cadence (ppm)"],
+            bio["Foulée (m)"],
+            bio["Distance (km)"],
+        ], axis=-1)
+
+        fbio.add_trace(go.Scatter(
+            x=bio["Allure (min/km)"], y=bio["Cadence (ppm)"],
+            mode="markers", name="Cadence (séance)",
+            marker=dict(size=7, color=C["pace"], opacity=0.30),
+            customdata=cd_bio,
+            hovertemplate="<b>%{customdata[0]}</b> · 📏 %{customdata[4]:.1f} km<br>"
+                          "🏃 Allure <b>%{customdata[1]}</b> /km<br>"
+                          "👟 Cadence <b>%{customdata[2]:.0f}</b> ppm · "
+                          "📐 Foulée <b>%{customdata[3]:.2f}</b> m<extra></extra>",
+        ), secondary_y=False)
+
+        fbio.add_trace(go.Scatter(
+            x=bio["Allure (min/km)"], y=bio["Foulée (m)"],
+            mode="markers", name="Foulée (séance)",
+            marker=dict(size=7, color=C["dist"], opacity=0.30, symbol="diamond"),
+            customdata=cd_bio,
+            hovertemplate="<b>%{customdata[0]}</b> · 📏 %{customdata[4]:.1f} km<br>"
+                          "🏃 Allure <b>%{customdata[1]}</b> /km<br>"
+                          "📐 Foulée <b>%{customdata[3]:.2f}</b> m · "
+                          "👟 Cadence <b>%{customdata[2]:.0f}</b> ppm<extra></extra>",
+        ), secondary_y=True)
+
+        # Courbes moyennes par tranche d'allure
+        if len(grp_b) >= 2:
+            grp_b["pace_lbl"] = grp_b["pace"].map(fmt_pace)
+            fbio.add_trace(go.Scatter(
+                x=grp_b["pace"], y=grp_b["cad"],
+                mode="lines+markers", name="Cadence moyenne (ppm)",
+                line=dict(color=C["pace"], width=3.5, shape="spline", smoothing=0.7),
+                marker=dict(size=9, color=C["pace"],
+                            line=dict(width=1.5, color="rgba(255,255,255,.6)")),
+                customdata=np.stack([grp_b["pace_lbl"], grp_b["stride"], grp_b["n"]], axis=-1),
+                hovertemplate="Tranche ~<b>%{customdata[0]}</b> /km (%{customdata[2]:.0f} séances)<br>"
+                              "👟 Cadence moy. : <b>%{y:.0f} ppm</b><br>"
+                              "📐 Foulée moy. : %{customdata[1]:.2f} m<extra></extra>",
+            ), secondary_y=False)
+
+            fbio.add_trace(go.Scatter(
+                x=grp_b["pace"], y=grp_b["stride"],
+                mode="lines+markers", name="Foulée moyenne (m)",
+                line=dict(color=C["dist"], width=3.5, shape="spline", smoothing=0.7),
+                marker=dict(size=9, symbol="diamond", color=C["dist"],
+                            line=dict(width=1.5, color="rgba(255,255,255,.6)")),
+                customdata=np.stack([grp_b["pace_lbl"], grp_b["cad"], grp_b["n"]], axis=-1),
+                hovertemplate="Tranche ~<b>%{customdata[0]}</b> /km (%{customdata[2]:.0f} séances)<br>"
+                              "📐 Foulée moy. : <b>%{y:.2f} m</b><br>"
+                              "👟 Cadence moy. : %{customdata[1]:.0f} ppm<extra></extra>",
+            ), secondary_y=True)
+
+        # Repère cadence 180 ppm si pertinent dans la plage
+        if bio["Cadence (ppm)"].max() >= 172 and bio["Cadence (ppm)"].min() <= 185:
+            fbio.add_hline(y=180, line=dict(color="rgba(91,143,249,.30)", width=1.2, dash="dot"),
+                           annotation_text="repère 180 ppm", annotation_position="top left",
+                           annotation_font=dict(color=C["pace"], size=10.5),
+                           secondary_y=False)
+
+        tv_b, tt_b = pace_ticks(bio["Allure (min/km)"], 0.25)
+        # Axe X inversé : lent à gauche -> rapide à droite
+        fbio.update_xaxes(autorange="reversed", tickvals=tv_b, ticktext=tt_b,
+                          title_text="Allure (min/km)  —  lent ⟶ rapide")
+        fbio.update_yaxes(title_text="Cadence (pas / min)", secondary_y=False,
+                          title_font=dict(color=C["pace"], size=12),
+                          tickfont=dict(color=C["pace"], size=11.5))
+        fbio.update_yaxes(title_text="Longueur de foulée (m)", showgrid=False, secondary_y=True,
+                          title_font=dict(color=C["dist"], size=12),
+                          tickfont=dict(color=C["dist"], size=11.5))
+        fbio.update_layout(
+            title="<i>De gauche à droite, comment tu accélères : fréquence des pas (bleue) vs amplitude (turquoise)</i>",
+            hovermode="closest",
+        )
+        show(fbio, 450)
+        st.caption("💡 **Vitesse = Cadence × Longueur de foulée.** "
+                   "Idéalement, les deux courbes montent ensemble vers la droite : "
+                   "si seule la foulée s'allonge à haute vitesse tandis que la cadence plafonne bas (< 165 ppm), "
+                   "attention au risque de *sur-foulée* (attaque talon devant le centre de gravité).")
+
+
+# ==========================================================
+# TAB RECORDS · RECORDS & LEUR PROGRESSION
+# ==========================================================
+with tab_rec:
+    # Les records se lisent toujours sur l'intégralité de l'historique running (`runs`)
+    pr_data = extract_pr_history(runs)
+
+    if not pr_data:
+        st.info("Aucun record exploitable trouvé dans l'historique (distances insuffisantes ou données absentes).")
+    else:
+        # ---- Recherche du dernier record battu (toutes distances confondues) ----
+        latest_events = []
+        for dist_lbl, info in pr_data.items():
+            prs_df = info["prs"]
+            # Si le record a été établi ou battu, on prend sa date actuelle
+            last_row = prs_df.iloc[-1]
+            latest_events.append({
+                "label": dist_lbl,
+                "date": last_row["Date"],
+                "sec": last_row["sec"],
+                "pace": last_row["pace"],
+                "gain": last_row["gain"],
+                "n_broken": info["n_broken"],
+            })
+        latest_events.sort(key=lambda x: x["date"], reverse=True)
+        last_pr = latest_events[0]
+
+        ref_today = pd.Timestamp(date.today())
+        # Si l'export est plus récent ou dans le futur/passé, on calcule par rapport à aujourd'hui
+        days_since = max(int((ref_today - last_pr["date"].normalize()).days), 0)
+        days_vs_last_run = max(int((runs["Date"].max().normalize() - last_pr["date"].normalize()).days), 0)
+
+        if days_since <= 30:
+            rec_col, rec_ico = C["ok"], "🔥"
+        elif days_since <= 120:
+            rec_col, rec_ico = C["eff"], "⚡"
+        else:
+            rec_col, rec_ico = C["pace"], "🏆"
+
+        gain_str = (f" · gain −{fmt_chrono(last_pr['gain'])}"
+                    if pd.notna(last_pr["gain"]) and last_pr["gain"] > 0 else " · record inaugural")
+        when_txt = ("Aujourd'hui !" if days_since == 0
+                    else "Hier !" if days_since == 1
+                    else f"Il y a {days_since} jours")
+
+        # ---- Carte mise en avant : Dernier record battu + synthèse ----
+        c_last, c_tot, c_src = st.columns([1.8, 1.1, 1.1])
+        c_last.markdown(
+            f'<div class="kpi" style="--acc:{rec_col}">'
+            f'<div class="kpi-lab">Dernier record battu</div>'
+            f'<div class="kpi-val" style="color:{rec_col}">{rec_ico} {when_txt} '
+            f'<small>· sur {last_pr["label"]} ({fmt_chrono(last_pr["sec"])})</small></div>'
+            f'<div class="kpi-dlt" style="color:{C["muted"]}">'
+            f'Le {last_pr["date"]:%d/%m/%Y} à {fmt_pace(last_pr["pace"])}/km{gain_str} '
+            f'({days_vs_last_run} j avant ta dernière sortie)</div></div>',
+            unsafe_allow_html=True,
+        )
+
+        total_improvements = sum(v["n_broken"] for v in pr_data.values())
+        kpi(c_tot, "Records améliorés", f"{total_improvements}", "fois au total",
+            None, color=C["eff"])
+
+        n_exact_cols = sum(1 for v in pr_data.values() if v["source_col"] is not None)
+        src_label = ("Splits Garmin" if n_exact_cols == len(pr_data)
+                     else f"{n_exact_cols}/{len(pr_data)} splits Garmin" if n_exact_cols > 0
+                     else "Séances complètes")
+        c_src.markdown(
+            f'<div class="kpi" style="--acc:{C["dist"]}">'
+            f'<div class="kpi-lab">Source de détection</div>'
+            f'<div class="kpi-val">{src_label}</div>'
+            f'<div class="kpi-dlt" style="color:{C["muted"]}">'
+            f'Historique complet ({len(runs)} courses analysées)</div></div>',
+            unsafe_allow_html=True,
+        )
+        st.write("")
+
+        # ---- Cartes des 5 distances phares (1 km, 5 km, 10 km, Semi, Marathon) ----
+        st.markdown("#### 🥇 Tes meilleures marques actuelles")
+        pr_cols = st.columns(len(PR_SPECS))
+        PR_PALETTE = {
+            "1 km": "#38BDF8",
+            "5 km": "#5B8FF9",
+            "10 km": "#36CFC9",
+            "Semi": "#FFC53D",
+            "Marathon": "#FF6B6B",
+        }
+
+        for col_ui, (lbl, d_km, _, _) in zip(pr_cols, PR_SPECS):
+            p_col = PR_PALETTE.get(lbl, C["pace"])
+            if lbl not in pr_data:
+                col_ui.markdown(
+                    f'<div class="kpi" style="--acc:{C["muted"]};opacity:.55">'
+                    f'<div class="kpi-lab">{lbl}</div>'
+                    f'<div class="kpi-val">—</div>'
+                    f'<div class="kpi-dlt flat">Aucune distance ≥ {d_km:g} km</div></div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                inf = pr_data[lbl]
+                tot_gain_sec = inf["first_sec"] - inf["best_sec"]
+                sub_txt = (f"▼ −{fmt_chrono(tot_gain_sec)} depuis le 1er ({inf['n_broken']}× battu)"
+                           if inf["n_broken"] > 0 else "1re marque de référence")
+                cls_g = "up" if inf["n_broken"] > 0 else "flat"
+                col_ui.markdown(
+                    f'<div class="kpi" style="--acc:{p_col}">'
+                    f'<div class="kpi-lab">{lbl} · {inf["best_date"]:%d/%m/%Y}</div>'
+                    f'<div class="kpi-val">{fmt_chrono(inf["best_sec"])}'
+                    f'<small> ({fmt_pace(inf["best_pace"])}/km)</small></div>'
+                    f'<div class="kpi-dlt {cls_g}">{sub_txt}</div></div>',
+                    unsafe_allow_html=True,
+                )
+
+        st.write("")
+        st.divider()
+
+        # ---- Graphique 1 : Vue d'ensemble en escalier de TOUTES les distances (en allure ou gain %) ----
+        st.markdown("#### 🪜 Progression en escalier de tes records")
+
+        ctrl1, ctrl2 = st.columns([1.4, 2.0])
+        view_mode = ctrl1.radio(
+            "Mode d'affichage",
+            ["Vue globale (allure /km)", "Détail chrono d'une distance"],
+            horizontal=True,
+        )
+
+        end_line_dt = runs["Date"].max()
+
+        if view_mode == "Vue globale (allure /km)":
+            avail_dists = list(pr_data.keys())
+            sel_dists = ctrl2.multiselect(
+                "Distances affichées",
+                options=avail_dists,
+                default=avail_dists,
+            )
+
+            f_step = go.Figure()
+            all_paces = []
+
+            for lbl in sel_dists:
+                inf = pr_data[lbl]
+                prs_df = inf["prs"].copy()
+                col_l = PR_PALETTE.get(lbl, C["pace"])
+
+                # Marche d'escalier prolongée jusqu'à la dernière date connue (record toujours actif)
+                xs = list(prs_df["Date"])
+                ys = list(prs_df["pace"])
+                all_paces.extend(ys)
+
+                # Trace des points où un record tombe
+                cd_pr = np.stack([
+                    prs_df["Date"].dt.strftime("%d/%m/%Y"),
+                    prs_df["sec"].map(fmt_chrono),
+                    prs_df["pace"].map(fmt_pace),
+                    prs_df["gain"].map(lambda g: f"−{fmt_chrono(g)}" if pd.notna(g) and g > 0 else "1er record"),
+                    prs_df["run_km"],
+                    np.where(prs_df["exact"], "Split Garmin exact", "Allure moy. séance"),
+                ], axis=-1)
+
+                # Escalier prolongé jusqu'à aujourd'hui / dernière course
+                xs_ext = xs + ([end_line_dt] if end_line_dt > xs[-1] else [])
+                ys_ext = ys + ([ys[-1]] if end_line_dt > xs[-1] else [])
+
+                f_step.add_trace(go.Scatter(
+                    x=xs_ext, y=ys_ext,
+                    mode="lines",
+                    name=f"{lbl} ({fmt_chrono(inf['best_sec'])})",
+                    line=dict(color=col_l, width=3, shape="hv"),
+                    hoverinfo="skip",
+                    legendgroup=lbl,
+                ))
+
+                f_step.add_trace(go.Scatter(
+                    x=xs, y=ys,
+                    mode="markers",
+                    name=lbl,
+                    showlegend=False,
+                    legendgroup=lbl,
+                    marker=dict(size=10, color=col_l, symbol="star-diamond",
+                                line=dict(width=1.5, color="#0E1117")),
+                    customdata=cd_pr,
+                    hovertemplate=(f"<b>🏆 Record {lbl}</b> · %{{customdata[0]}}<br>"
+                                   "⏱️ Chrono : <b>%{customdata[1]}</b> (%{customdata[2]} /km)<br>"
+                                   "📉 Progression : <b>%{customdata[3]}</b><br>"
+                                   "📏 Sortie de %{customdata[4]:.1f} km · <i>%{customdata[5]}</i>"
+                                   "<extra></extra>"),
+                ))
+
+            if all_paces:
+                tv_p, tt_p = pace_ticks(pd.Series(all_paces), 0.25)
+                f_step.update_yaxes(autorange="reversed", tickvals=tv_p, ticktext=tt_p,
+                                    title_text="Allure record (min/km)")
+            f_step.update_xaxes(title_text="Date", tickformat="%b %Y")
+            f_step.update_layout(
+                title="<i>Chaque marche vers le haut correspond à un nouveau record personnel battu</i>",
+                hovermode="closest",
+            )
+            show(f_step, 460)
+            st.caption("💡 L'axe vertical est exprimé en **allure (min/km)** pour superposer du 1 km au marathon "
+                       "sur le même graphique : plus la marche monte, plus le record est rapide. "
+                       "Passe en mode *Détail chrono d'une distance* pour voir tes temps exacts et toutes tes tentatives.")
+
+        else:
+            avail_dists = list(pr_data.keys())
+            chosen = ctrl2.selectbox("Choisis la distance à inspecter", options=avail_dists,
+                                     index=min(1, len(avail_dists) - 1))
+            inf = pr_data[chosen]
+            prs_df = inf["prs"].copy()
+            att_df = inf["attempts"].copy()
+            col_l = PR_PALETTE.get(chosen, C["pace"])
+
+            f_det = go.Figure()
+
+            # Toutes les séances / splits sur cette distance en arrière-plan (en minutes pour l'axe Y)
+            att_min = att_df["sec"] / 60.0
+            cd_att = np.stack([
+                att_df["Date"].dt.strftime("%d/%m/%Y"),
+                att_df["sec"].map(fmt_chrono),
+                ((att_df["sec"] / 60.0) / inf["dist_km"]).map(fmt_pace),
+                att_df["run_km"],
+            ], axis=-1)
+            f_det.add_trace(go.Scatter(
+                x=att_df["Date"], y=att_min,
+                mode="markers", name=f"Meilleur passage {chosen} de la séance",
+                marker=dict(size=7, color=C["muted"], opacity=0.38),
+                customdata=cd_att,
+                hovertemplate=f"<b>%{{customdata[0]}}</b> (sortie de %{{customdata[3]:.1f}} km)<br>"
+                              f"⏱️ Passage {chosen} : <b>%{{customdata[1]}}</b> (%{{customdata[2]}} /km)"
+                              "<extra></extra>",
+            ))
+
+            # Escalier du record personnel
+            xs = list(prs_df["Date"])
+            ys = list(prs_df["sec"] / 60.0)
+            xs_ext = xs + ([end_line_dt] if end_line_dt > xs[-1] else [])
+            ys_ext = ys + ([ys[-1]] if end_line_dt > xs[-1] else [])
+
+            f_det.add_trace(go.Scatter(
+                x=xs_ext, y=ys_ext,
+                mode="lines", name=f"Record {chosen} (escalier)",
+                line=dict(color=col_l, width=3.5, shape="hv"),
+                hoverinfo="skip",
+            ))
+
+            cd_pr = np.stack([
+                prs_df["Date"].dt.strftime("%d/%m/%Y"),
+                prs_df["sec"].map(fmt_chrono),
+                prs_df["pace"].map(fmt_pace),
+                prs_df["gain"].map(lambda g: f"−{fmt_chrono(g)}" if pd.notna(g) and g > 0 else "1er record"),
+                prs_df["run_km"],
+            ], axis=-1)
+
+            f_det.add_trace(go.Scatter(
+                x=xs, y=ys,
+                mode="markers+text", name="Record battu",
+                marker=dict(size=12, color=col_l, symbol="star-diamond",
+                            line=dict(width=1.5, color="#0E1117")),
+                text=prs_df["sec"].map(fmt_chrono),
+                textposition="top right",
+                textfont=dict(color=col_l, size=11),
+                customdata=cd_pr,
+                hovertemplate=(f"<b>🏆 Nouveau record {chosen}</b> · %{{customdata[0]}}<br>"
+                               "⏱️ Chrono : <b>%{customdata[1]}</b> (%{customdata[2]} /km)<br>"
+                               "📉 Gain : <b>%{customdata[3]}</b> · sortie de %{customdata[4]:.1f} km"
+                               "<extra></extra>"),
+            ))
+
+            # Ticks formatés en chrono (mm:ss ou h:mm:ss) sur l'axe Y, orienté vers le haut quand le chrono baisse
+            y_all = pd.concat([prs_df["sec"] / 60.0,
+                               att_min[att_min <= (prs_df["sec"].max() / 60.0) * 1.25]])
+            y_lo, y_hi = float(y_all.min()), float(y_all.max())
+            span_m = max(y_hi - y_lo, 0.5)
+            raw_ticks = np.linspace(max(y_lo - span_m * 0.12, 0.1), y_hi + span_m * 0.10, 7)
+            f_det.update_yaxes(
+                autorange="reversed",
+                range=[y_hi + span_m * 0.12, max(y_lo - span_m * 0.18, 0.05)],
+                tickvals=list(raw_ticks),
+                ticktext=[fmt_chrono(v * 60.0) for v in raw_ticks],
+                title_text=f"Chrono {chosen}",
+            )
+            f_det.update_xaxes(title_text="Date", tickformat="%b %Y")
+            f_det.update_layout(
+                title=f"<i>{chosen} : de {fmt_chrono(inf['first_sec'])} à {fmt_chrono(inf['best_sec'])} "
+                      f"({len(prs_df)} jalon(s) record sur {len(att_df)} séances éligibles)</i>",
+                hovermode="closest",
+            )
+            show(f_det, 450)
+
+        # ---- Tableau récapitulatif de l'historique des records battus ----
+        with st.expander("📜 Historique complet de tous les records battus", expanded=False):
+            hist_rows = []
+            for lbl, inf in pr_data.items():
+                for idx_r, r_pr in inf["prs"].iterrows():
+                    hist_rows.append({
+                        "Date": r_pr["Date"],
+                        "Distance": lbl,
+                        "Chrono": fmt_chrono(r_pr["sec"]),
+                        "Allure /km": fmt_pace(r_pr["pace"]),
+                        "Gain": (f"−{fmt_chrono(r_pr['gain'])}"
+                                 if pd.notna(r_pr["gain"]) and r_pr["gain"] > 0 else "1re référence"),
+                        "Distance séance": f"{r_pr['run_km']:.1f} km",
+                        "FC moy": f"{r_pr['bpm']:.0f} bpm" if pd.notna(r_pr["bpm"]) else "—",
+                        "Source": "Split Garmin" if r_pr["exact"] else "Séance complète",
+                    })
+            if hist_rows:
+                hist_df = pd.DataFrame(hist_rows).sort_values("Date", ascending=False)
+                st.dataframe(
+                    hist_df, use_container_width=True, hide_index=True,
+                    column_config={
+                        "Date": st.column_config.DatetimeColumn("Date", format="DD/MM/YYYY"),
+                    },
+                )
+
+
 # ==========================================================
 # TAB 3 · CHARGE & VOLUME
 # ==========================================================
@@ -1555,9 +2169,11 @@ with tab4:
 # TAB 5 · SÉANCES
 # ==========================================================
 with tab5:
+    _extra_cols = [c for c in ("Cadence (ppm)", "Foulée (m)") if c in d.columns and d[c].notna().any()]
     tbl = d.sort_values("Date", ascending=False)[[
         "Date", "Distance (km)", "Temps (min)", "Allure txt", "BPM moyen",
-        "%FCmax", "Zone", "Indice efficacité", "Température", "Ressenti", "Effet entraînement"]].rename(
+        "%FCmax", "Zone", "Indice efficacité"] + _extra_cols + [
+        "Température", "Ressenti", "Effet entraînement"]].rename(
         columns={"Allure txt": "Allure /km"})
     tbl["Zone"] = tbl["Zone"].astype(str).str.split("  ").str[0]
 
@@ -1572,5 +2188,7 @@ with tab5:
             "BPM moyen": st.column_config.NumberColumn("FC moy", format="%.0f bpm"),
             "%FCmax": st.column_config.NumberColumn("% FCmax", format="%.0f %%"),
             "Indice efficacité": st.column_config.NumberColumn("Indice", format="%.2f"),
+            "Cadence (ppm)": st.column_config.NumberColumn("Cadence", format="%.0f ppm"),
+            "Foulée (m)": st.column_config.NumberColumn("Foulée", format="%.2f m"),
             "Température": st.column_config.NumberColumn("Temp.", format="%.0f °C"),
         })
