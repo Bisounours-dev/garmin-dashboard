@@ -368,6 +368,24 @@ def sync_garmin(client, start, with_feel):
                  if _api_to_export(a)["sportType"] == "RUNNING"]
     vo2 = _api_vo2(client, start, end, run_dates)
 
+    # [AJOUT] Prédictions de course Garmin (historique si disponible, sinon valeur du jour)
+    preds_api = []
+    try:
+        cur_p = start
+        while cur_p <= end:
+            stop_p = min(cur_p + timedelta(days=364), end)
+            try:
+                got = client.get_race_predictions(cur_p.isoformat(), stop_p.isoformat(), "daily")
+                preds_api += got if isinstance(got, list) else [got]
+            except Exception:
+                pass
+            cur_p = stop_p + timedelta(days=1)
+        if not preds_api:
+            got = client.get_race_predictions()
+            preds_api = got if isinstance(got, list) else [got]
+    except Exception:
+        pass
+
     # Écriture dans un dossier temporaire puis remplacement de Data_Garmin
     os.makedirs(BASE_DIR, exist_ok=True)
     tmp = tempfile.mkdtemp(dir=BASE_DIR)
@@ -376,6 +394,7 @@ def sync_garmin(client, start, with_feel):
         ("DI-Connect-Fitness", "api_summarizedActivities.json", [{"summarizedActivitiesExport": export}]),
         ("DI-Connect-User", "api_heartRateZones.json", hrz_api),
         ("DI-Connect-Metrics", "MetricsMaxMetData_api.json", vo2),
+        ("DI-Connect-Metrics", "RunRacePredictions_api.json", [x for x in preds_api if x]),
     ]:
         os.makedirs(os.path.join(new_dir, sub), exist_ok=True)
         with open(os.path.join(new_dir, sub, fn), "w", encoding="utf-8") as fh:
@@ -710,7 +729,8 @@ kpi(r2[2], "Plus longue sortie 28 j", f'{cur["Distance (km)"].max():.1f}', "km",
     color="#94A3B8")
 
 st.write("")
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["  📈 Vue d'ensemble  ", "  ⚡ Performance  ",
+tab1, tab2, tab_prog, tab3, tab4, tab5 = st.tabs(["  📈 Vue d'ensemble  ", "  ⚡ Performance  ",
+                                        "  🚀 Progression  ",
                                         "  🏋️ Charge & volume  ", "  😊 Ressenti  ",
                                         "  🗂️ Séances  "])
 
@@ -1086,6 +1106,494 @@ with tab2:
     show(fd, 330)
 
                 
+# ==========================================================
+# TAB PROGRESSION · [AJOUT] FC/allure comparables · Records · Prédictions
+# ==========================================================
+REC_DIST = [("1 km", 1000.0), ("5 km", 5000.0), ("10 km", 10000.0),
+            ("Semi", 21097.5), ("Marathon", 42195.0)]
+REC_COL = {"1 km": C["pace"], "5 km": C["dist"], "10 km": C["ok"],
+           "Semi": C["eff"], "Marathon": C["hr"]}
+PRED_DIST = [("5 km", 5000.0), ("10 km", 10000.0), ("Semi", 21097.5), ("Marathon", 42195.0)]
+RIEGEL_K = 1.06
+RP_KEYS = {"racetime5k": "5 km", "racetime10k": "10 km",
+           "racetimehalf": "Semi", "racetimemarathon": "Marathon"}
+
+
+def fmt_hms(sec):
+    """1234 s -> '20:34' ; 5025 s -> '1:23:45'"""
+    if sec is None or pd.isna(sec) or np.isinf(sec):
+        return "—"
+    sec = int(round(float(sec)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def time_ticks(series):
+    """Graduations lisibles (h:mm:ss) pour un axe exprimé en secondes."""
+    s = pd.Series(series).replace([np.inf, -np.inf], np.nan).dropna()
+    if s.empty:
+        return None, None
+    lo, hi = float(s.min()), float(s.max())
+    span = max(hi - lo, 1.0)
+    step = next((st_ for st_ in (5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
+                 if span / st_ <= 5), 3600)
+    vals = np.arange(np.floor(lo / step) * step, np.ceil(hi / step) * step + step, step)
+    return list(vals), [fmt_hms(v) for v in vals]
+
+
+def card(col, label, value, unit="", sub="", color=C["pace"]):
+    col.markdown(
+        f'<div class="kpi" style="--acc:{color}">'
+        f'<div class="kpi-lab">{label}</div>'
+        f'<div class="kpi-val">{value}<small> {unit}</small></div>'
+        f'<div class="kpi-dlt" style="color:{C["muted"]}">{sub}</div></div>',
+        unsafe_allow_html=True)
+
+
+def _split_cols(df):
+    """Associe chaque distance cible à une colonne fastestSplit_xxx (tolérance 1 %)."""
+    found = {}
+    for c in df.columns:
+        lc = str(c).lower()
+        if not lc.startswith("fastestsplit_"):
+            continue
+        try:
+            suf = float(lc.split("_", 1)[1])
+        except ValueError:
+            continue
+        for lab, dm in REC_DIST:
+            if abs(suf - dm) / dm < 0.01 and lab not in found:
+                found[lab] = c
+    return found
+
+
+def best_efforts(df):
+    """Meilleurs efforts par activité : Date, Distance, D (m), sec, Source.
+
+    1) champs Garmin fastestSplit_* (meilleur segment à l'intérieur de la sortie)
+    2) à défaut : sortie complète d'une longueur proche (0,5 % de moins à 6 % de plus),
+       ramenée au prorata à la distance exacte.
+    """
+    cols = _split_cols(df)
+    dist_m = df["Distance (km)"] * 1000
+    out = []
+    for lab, dm in REC_DIST:
+        if lab in cols:
+            s = pd.to_numeric(df[cols[lab]], errors="coerce").astype(float)
+            s = s.where(s > 0)
+            if s.notna().any() and s.median() / (dm / 1000) > 1500:     # ms -> s
+                s = s / 1000.0
+            src = pd.Series("Garmin fastestSplit", index=df.index)
+        else:
+            s = pd.Series(np.nan, index=df.index)
+            src = pd.Series("", index=df.index)
+        pace_s = s / (dm / 1000)
+        s = s.where(pace_s.between(120, 1200))                       # 2:00 à 20:00 /km
+        near = dist_m.between(dm * 0.995, dm * 1.06) & s.isna()
+        fb = df["Temps (min)"] * 60 * dm / dist_m
+        s = s.where(~near, fb)
+        src = src.where(~near, "Sortie complète")
+        e = pd.DataFrame({"Date": df["Date"], "Distance": lab, "D": dm,
+                          "sec": s, "Source": src}).dropna(subset=["sec"])
+        out.append(e)
+    if not out:
+        return pd.DataFrame(columns=["Date", "Distance", "D", "sec", "Source"])
+    return pd.concat(out, ignore_index=True).sort_values("Date").reset_index(drop=True)
+
+
+def record_history(eff):
+    """Ne garde que les efforts qui battent tous les précédents (par distance)."""
+    rows = []
+    for lab, _ in REC_DIST:
+        e = eff[eff["Distance"] == lab].sort_values("Date")
+        if e.empty:
+            continue
+        prev = e["sec"].cummin().shift()
+        r = e[prev.isna() | (e["sec"] < prev)].copy()
+        r["Ancien"] = r["sec"].cummin().shift()
+        r["Gain (s)"] = r["Ancien"] - r["sec"]
+        rows.append(r)
+    if not rows:
+        return pd.DataFrame(columns=["Date", "Distance", "D", "sec", "Source", "Ancien", "Gain (s)"])
+    return pd.concat(rows, ignore_index=True)
+
+
+def _vdot_pct(t):
+    return 0.8 + 0.1894393 * np.exp(-0.012778 * t) + 0.2989558 * np.exp(-0.1932605 * t)
+
+
+def _vdot_vo2(v):
+    return -4.60 + 0.182258 * v + 0.000104 * v * v
+
+
+def vdot_time(vdot, dm):
+    """Temps (s) prédit par les tables de Jack Daniels pour une VO2max (VDOT) donnée."""
+    lo, hi = dm / 1000 * 1.5, dm / 1000 * 15.0          # minutes
+    for _ in range(60):
+        t = (lo + hi) / 2
+        val = _vdot_vo2(dm / t) / _vdot_pct(t)
+        lo, hi = (t, hi) if val > vdot else (lo, t)
+    return (lo + hi) / 2 * 60
+
+
+def _rp_collect(node, out):
+    if isinstance(node, dict):
+        keys = {str(k).lower(): k for k in node}
+        hit = [k for k in RP_KEYS if k in keys]
+        if hit:
+            dk = next((keys[k] for k in ("calendardate", "timestamp", "date", "fromcalendardate")
+                       if k in keys), None)
+            row = {"raw": node.get(dk) if dk else None}
+            for k in hit:
+                row[RP_KEYS[k]] = node.get(keys[k])
+            out.append(row)
+        for v in node.values():
+            _rp_collect(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            _rp_collect(v, out)
+    return out
+
+
+@st.cache_data(show_spinner="Lecture des prédictions de course Garmin…")
+def load_race_predictions(data_dir, sig):
+    """Série des temps prédits par la montre (fichiers RunRacePredictions_*.json)."""
+    rows = []
+    for root, _dirs, files in os.walk(data_dir):
+        for fn in files:
+            low = fn.lower()
+            if not low.endswith(".json") or "predict" not in low:
+                continue
+            try:
+                with open(os.path.join(root, fn), "r", encoding="utf-8") as fh:
+                    rows += _rp_collect(json.load(fh), [])
+            except Exception:
+                continue
+    labs = [l for l, _ in PRED_DIST]
+    if not rows:
+        return pd.DataFrame(columns=["Date"] + labs)
+    p = pd.DataFrame(rows)
+    ms = pd.to_numeric(p["raw"], errors="coerce")
+    dt = pd.to_datetime(p["raw"].astype(str), errors="coerce", format="ISO8601", utc=True)
+    dt = dt.where(ms.isna(), pd.to_datetime(ms, unit="ms", errors="coerce", utc=True))
+    p["Date"] = pd.to_datetime(dt, utc=True).dt.tz_convert(None).dt.normalize()
+    for l in labs:
+        p[l] = pd.to_numeric(p[l], errors="coerce") if l in p.columns else np.nan
+        p[l] = p[l].where(p[l] > 0)
+        if p[l].notna().any() and p[l].median() > 100_000:           # ms -> s
+            p[l] = p[l] / 1000.0
+    p = p.dropna(subset=["Date"]).dropna(subset=labs, how="all")
+    if p.empty:
+        return pd.DataFrame(columns=["Date"] + labs)
+    p = p.sort_values("Date").groupby("Date", as_index=False)[labs].last()
+    return p.reset_index(drop=True)
+
+
+tabP = tab_prog
+with tabP:
+
+    # ==========================================================
+    #  1 · FC à allure fixe / allure à FC fixe
+    # ==========================================================
+    st.markdown("#### ❤️ Progression aérobie · uniquement des sorties comparables")
+
+    m1, m2 = st.columns([1.2, 2])
+    pg_mode = m1.radio("Indicateur", ["FC à allure fixe", "Allure à FC fixe"], horizontal=True,
+                       key="pg_mode")
+    pg_dur = m1.slider("Durée minimale de la sortie (min)", 0, 90, 20, 5, key="pg_dur",
+                       help="Écarte les échauffements, retours au calme et sorties trop courtes.")
+    PACE_OPTS = [round(x / 60, 4) for x in range(180, 541, 5)]          # 3:00 → 9:00 /km, pas 5 s
+
+    base = d.dropna(subset=["BPM moyen", "Allure (min/km)"])
+    base = base[base["Temps (min)"] >= pg_dur]
+
+    if pg_mode == "FC à allure fixe":
+        lo_p, hi_p = m2.select_slider("Plage d'allure (min/km)", options=PACE_OPTS,
+                                      value=(5.5, 6.0), format_func=fmt_pace, key="pg_pace")
+        sel = base[base["Allure (min/km)"].between(lo_p, hi_p)].copy()
+        ycol, ylab, ycolor = "BPM moyen", "FC moyenne (bpm)", C["hr"]
+        crit = f"allure entre {fmt_pace(lo_p)} et {fmt_pace(hi_p)} /km"
+    else:
+        z2_lo, z2_hi = int(bpm_lim[1]), int(min(bpm_lim[2], hrmax))
+        lo_h, hi_h = m2.slider("Plage de FC moyenne (bpm) · Z2 par défaut", 90, int(hrmax),
+                               (z2_lo, z2_hi), 1, key="pg_hr")
+        sel = base[base["BPM moyen"].between(lo_h, hi_h)].copy()
+        ycol, ylab, ycolor = "Allure (min/km)", "Allure (min/km)", C["pace"]
+        crit = f"FC moyenne entre {lo_h} et {hi_h} bpm"
+
+    if len(sel) < 3:
+        st.info(f"Seulement {len(sel)} sortie(s) avec {crit} et ≥ {pg_dur} min sur la période. "
+                "Élargis la plage ou la période.")
+    else:
+        sel = sel.sort_values("Date")
+        k = max(len(sel) // 3, 1)
+        first, last = sel[ycol].iloc[:k].mean(), sel[ycol].iloc[-k:].mean()
+        diff = last - first
+
+        c1, c2, c3 = st.columns(3)
+        card(c1, "Sorties comparables", f"{len(sel)}", "",
+             f"{crit} · ≥ {pg_dur} min", color=C["load"])
+        if pg_mode == "FC à allure fixe":
+            kpi(c2, "FC moyenne récente", f"{last:.0f}", "bpm", pct(last, first),
+                delta_txt=f"vs tes {k} premières", color=C["hr"], reverse=True)
+            good = diff < 0
+            card(c3, "Écart", f"{diff:+.1f}", "bpm",
+                 "✅ même allure, cœur plus bas : progression aérobie" if good
+                 else "⚠️ même allure, cœur plus haut : fatigue, chaleur ou perte de forme",
+                 color=C["ok"] if good else C["warn"])
+        else:
+            kpi(c2, "Allure récente", fmt_pace(last), "/km", pct(last, first),
+                delta_txt=f"vs tes {k} premières", color=C["pace"], reverse=True)
+            good = diff < 0
+            card(c3, "Écart", f"{diff * 60:+.0f}", "s/km",
+                 "✅ même FC, allure plus rapide : progression aérobie" if good
+                 else "⚠️ même FC, allure plus lente : fatigue, chaleur ou perte de forme",
+                 color=C["ok"] if good else C["warn"])
+        st.write("")
+
+        trend = sel[ycol].rolling(smooth, min_periods=2, center=True).mean()
+        cdp = np.stack([sel["Allure txt"], sel["BPM moyen"], sel["Distance (km)"],
+                        sel["Température"].round(0), sel["Temps (min)"]], -1)
+        fa = go.Figure()
+        fa.add_trace(go.Scatter(
+            x=sel["Date"], y=sel[ycol], mode="markers", name="Sortie",
+            marker=dict(size=9, color=ycolor, opacity=.5,
+                        line=dict(width=1, color="rgba(255,255,255,.25)")),
+            customdata=cdp,
+            hovertemplate="<b>%{x|%d/%m/%Y}</b><br>🏃 %{customdata[0]} /km · "
+                          "❤️ %{customdata[1]:.0f} bpm<br>📏 %{customdata[2]:.1f} km · "
+                          "⏱️ %{customdata[4]:.0f} min · 🌡️ %{customdata[3]}°C<extra></extra>"))
+        fa.add_trace(go.Scatter(
+            x=sel["Date"], y=trend, mode="lines", name=f"Tendance ({smooth} sorties)",
+            line=dict(color=ycolor, width=3.5, shape="spline", smoothing=0.8),
+            connectgaps=True, hoverinfo="skip"))
+        if pg_mode == "FC à allure fixe":
+            fa.update_yaxes(title_text=ylab)
+            ttl = f"<i>FC moyenne à {crit} · objectif : la courbe descend</i>"
+        else:
+            tv, tt = pace_ticks(sel[ycol], .25)
+            fa.update_yaxes(title_text=ylab, autorange="reversed", tickvals=tv, ticktext=tt)
+            ttl = f"<i>Allure à {crit} · objectif : la courbe monte</i>"
+        fa.update_xaxes(title_text="Date", tickformat="%d %b %Y")
+        fa.update_layout(title=ttl, hovermode="closest")
+        show(fa, 420)
+        st.caption("💡 Contrairement à l'indice d'efficacité qui mélange fractionnés, footings et "
+                   "sorties longues, cette courbe ne compare que des sorties **du même type**. "
+                   "Pense à la météo : à allure égale, la FC grimpe de plusieurs bpm par forte "
+                   "chaleur (température visible au survol).")
+
+    st.divider()
+
+    # ==========================================================
+    #  2 · Records et leur progression
+    # ==========================================================
+    st.markdown("#### 🏆 Records personnels et leur progression")
+
+    eff_all = best_efforts(runs)
+    recs = record_history(eff_all)
+
+    if recs.empty:
+        st.info("Aucun record exploitable : ton export ne contient pas de champs "
+                "`fastestSplit_*` et aucune sortie ne correspond à 1 km, 5 km, 10 km, "
+                "semi ou marathon.")
+    else:
+        today = pd.Timestamp.today().normalize()
+        last_rec = recs.sort_values("Date").iloc[-1]
+        n_days = int((today - last_rec["Date"].normalize()).days)
+        gain_txt = (f" · {fmt_hms(last_rec['Gain (s)'])} gagnées"
+                    if pd.notna(last_rec["Gain (s)"]) else " · premier chrono sur la distance")
+
+        rc = st.columns([1.35, 1, 1, 1, 1, 1])
+        card(rc[0], "Dernier record battu",
+             f"il y a {n_days}", "jour" + ("s" if n_days > 1 else ""),
+             f"{last_rec['Distance']} en {fmt_hms(last_rec['sec'])} le "
+             f"{last_rec['Date']:%d/%m/%Y}{gain_txt}",
+             color=C["ok"] if n_days <= 30 else (C["warn"] if n_days <= 120 else C["muted"]))
+        for i, (lab, dm) in enumerate(REC_DIST):
+            r = recs[recs["Distance"] == lab]
+            if r.empty:
+                card(rc[i + 1], f"Record {lab}", "—", "", "pas encore couru", color=C["muted"])
+            else:
+                b = r.iloc[-1]
+                card(rc[i + 1], f"Record {lab}", fmt_hms(b["sec"]), "",
+                     f"{fmt_pace(b['sec'] / (dm / 1000) / 60)} /km · {b['Date']:%d/%m/%Y}",
+                     color=REC_COL[lab])
+        st.write("")
+
+        fr_ = go.Figure()
+        end_x = max(tmax, today)
+        for lab, dm in REC_DIST:
+            r = recs[recs["Distance"] == lab].sort_values("Date")
+            if r.empty:
+                continue
+            pace_r = r["sec"] / (dm / 1000) / 60
+            xs = list(r["Date"]) + [end_x]
+            ys = list(pace_r) + [pace_r.iloc[-1]]
+            fr_.add_trace(go.Scatter(
+                x=xs, y=ys, mode="lines", line_shape="hv", legendgroup=lab,
+                name=lab, line=dict(color=REC_COL[lab], width=2.6), hoverinfo="skip"))
+            gain = r["Gain (s)"].map(lambda g: f"− {fmt_hms(g)}" if pd.notna(g) else "1er chrono")
+            fr_.add_trace(go.Scatter(
+                x=r["Date"], y=pace_r, mode="markers", legendgroup=lab, showlegend=False,
+                marker=dict(size=9, color=REC_COL[lab], symbol="star",
+                            line=dict(width=1, color="rgba(255,255,255,.4)")),
+                customdata=np.stack([r["sec"].map(fmt_hms), pace_r.map(fmt_pace), gain,
+                                     r["Source"]], -1),
+                hovertemplate=f"<b>{lab}</b> · %{{x|%d/%m/%Y}}<br>⏱️ <b>%{{customdata[0]}}</b>"
+                              " (%{customdata[1]} /km)<br>%{customdata[2]}"
+                              "<br><span style='font-size:10px'>%{customdata[3]}</span>"
+                              "<extra></extra>"))
+        all_p = recs["sec"] / (recs["D"] / 1000) / 60
+        tv, tt = pace_ticks(all_p, .25)
+        fr_.update_yaxes(title_text="Allure du record (min/km)", autorange="reversed",
+                         tickvals=tv, ticktext=tt)
+        fr_.update_xaxes(title_text="Date", tickformat="%b %Y")
+        fr_.update_layout(title="<i>Chaque marche vers le haut = un record battu (⭐)</i>",
+                          hovermode="closest")
+        show(fr_, 440)
+        srcs_used = set(recs["Source"])
+        st.caption("💡 Records calculés sur **tout l'historique**, sans tenir compte des filtres. "
+                   "Les distances sont comparées en allure pour tenir sur un seul graphique. "
+                   + ("Source : champs Garmin `fastestSplit_*` (meilleur segment à l'intérieur "
+                      "d'une sortie). " if "Garmin fastestSplit" in srcs_used else "")
+                   + ("Quand ce champ manque, la sortie complète de longueur proche est "
+                      "ramenée à la distance exacte." if "Sortie complète" in srcs_used else ""))
+
+        with st.expander("📜 Historique détaillé des records"):
+            hist = recs.sort_values("Date", ascending=False).copy()
+            hist["Temps"] = hist["sec"].map(fmt_hms)
+            hist["Allure /km"] = (hist["sec"] / (hist["D"] / 1000) / 60).map(fmt_pace)
+            hist["Gain"] = hist["Gain (s)"].map(lambda g: fmt_hms(g) if pd.notna(g) else "—")
+            st.dataframe(hist[["Date", "Distance", "Temps", "Allure /km", "Gain", "Source"]],
+                         use_container_width=True, hide_index=True,
+                         column_config={"Date": st.column_config.DatetimeColumn(
+                             "Date", format="DD/MM/YYYY")})
+
+    st.divider()
+
+    # ==========================================================
+    #  3 · Prédictions de course
+    # ==========================================================
+    st.markdown("#### 🔮 Prédictions de course")
+
+    p_start, p_end = d["Date"].min().normalize(), tmax.normalize()
+    preds = {}                                     # source -> DataFrame Date + 4 distances
+
+    # a) prédicteur Garmin
+    gp = load_race_predictions(DATA_DIR, os.path.getmtime(JSON_FILE))
+    gp = gp[(gp["Date"] >= p_start) & (gp["Date"] <= p_end)] if len(gp) else gp
+    if len(gp):
+        preds["Prédicteur Garmin"] = gp
+
+    # b) VDOT (Jack Daniels) à partir de la VO2max Garmin
+    vprof_p, _ = load_vo2_profile(DATA_DIR, os.path.getmtime(JSON_FILE))
+    if len(vprof_p):
+        vv = vprof_p[(vprof_p["Date"] >= p_start) & (vprof_p["Date"] <= p_end)].copy()
+        if len(vv):
+            cache_v = {}
+            for lab, dm in PRED_DIST:
+                vv[lab] = [cache_v.setdefault((round(x, 1), dm), vdot_time(round(x, 1), dm))
+                           for x in vv["VO2"]]
+            preds["VDOT (depuis ta VO2max)"] = vv[["Date"] + [l for l, _ in PRED_DIST]]
+
+    # c) Riegel à partir des meilleures performances des 90 derniers jours
+    whole = runs[runs["Distance (km)"] >= 3][["Date"]].copy()
+    whole["D"] = runs["Distance (km)"] * 1000
+    whole["sec"] = runs["Temps (min)"] * 60
+    cand = pd.concat([eff_all[["Date", "D", "sec"]], whole.dropna()], ignore_index=True)
+    cand = cand[(cand["D"] >= 3000) & (cand["sec"] > 0)].sort_values("Date")
+    if len(cand):
+        weeks_p = list(pd.date_range(p_start, p_end, freq="7D"))
+        if not weeks_p or weeks_p[-1] != p_end:
+            weeks_p.append(p_end)
+        cd_ = cand["Date"].to_numpy()
+        cD, cS = cand["D"].to_numpy(float), cand["sec"].to_numpy(float)
+        rows = []
+        for w in weeks_p:
+            w_end = w + timedelta(days=1)
+            m = (cd_ >= np.datetime64(w - timedelta(days=90))) & (cd_ < np.datetime64(w_end))
+            if not m.any():
+                continue
+            row = {"Date": w}
+            for lab, dm in PRED_DIST:
+                row[lab] = float(np.min(cS[m] * (dm / cD[m]) ** RIEGEL_K))
+            rows.append(row)
+        if rows:
+            preds["Riegel (meilleures perfs 90 j)"] = pd.DataFrame(rows)
+
+    if not preds:
+        st.info("Impossible d'établir des prédictions : ni prédicteur Garmin dans l'export, "
+                "ni VO2max, ni performance d'au moins 3 km sur la période.")
+    else:
+        SRC_STYLE = {"Prédicteur Garmin": ("solid", C["ok"]),
+                     "VDOT (depuis ta VO2max)": ("dash", C["eff"]),
+                     "Riegel (meilleures perfs 90 j)": ("dot", C["load"])}
+        src_list = list(preds)
+        main_src = st.radio("Source des chronos affichés en cartes", src_list, horizontal=True,
+                            key="pred_src")
+        pm = preds[main_src]
+
+        pc = st.columns(4)
+        for i, (lab, dm) in enumerate(PRED_DIST):
+            s = pm[["Date", lab]].dropna()
+            if s.empty:
+                card(pc[i], f"{lab} prédit", "—", "", "pas de donnée", color=C["muted"])
+                continue
+            now_, first_ = float(s[lab].iloc[-1]), float(s[lab].iloc[0])
+            kpi(pc[i], f"{lab} prédit", fmt_hms(now_),
+                f"{fmt_pace(now_ / (dm / 1000) / 60)} /km", pct(now_, first_),
+                delta_txt=f"({fmt_hms(abs(now_ - first_))}) vs début de période",
+                color=REC_COL[lab], reverse=True)
+        st.write("")
+
+        fp_ = make_subplots(rows=2, cols=2, vertical_spacing=.20, horizontal_spacing=.10,
+                            subplot_titles=[l for l, _ in PRED_DIST])
+        for i, (lab, dm) in enumerate(PRED_DIST):
+            r, c = i // 2 + 1, i % 2 + 1
+            allv = []
+            for src, pdf in preds.items():
+                s = pdf[["Date", lab]].dropna()
+                if s.empty:
+                    continue
+                dash, col = SRC_STYLE[src]
+                allv.append(s[lab])
+                fp_.add_trace(go.Scatter(
+                    x=s["Date"], y=s[lab], mode="lines", name=src, legendgroup=src,
+                    showlegend=(i == 0), line=dict(color=col, width=2.6, dash=dash,
+                                                   shape="spline", smoothing=0.6),
+                    customdata=np.stack([s[lab].map(fmt_hms),
+                                         (s[lab] / (dm / 1000) / 60).map(fmt_pace)], -1),
+                    hovertemplate=f"<b>{lab}</b> · {src}<br>%{{x|%d/%m/%Y}} → "
+                                  "<b>%{customdata[0]}</b> (%{customdata[1]} /km)"
+                                  "<extra></extra>"), row=r, col=c)
+            rr = recs[recs["Distance"] == lab] if len(recs) else recs
+            if len(rr):
+                best = float(rr["sec"].min())
+                allv.append(pd.Series([best]))
+                fp_.add_hline(y=best, line=dict(color="rgba(255,255,255,.35)", width=1, dash="dot"),
+                              annotation_text=f"record {fmt_hms(best)}",
+                              annotation_position="bottom left",
+                              annotation_font=dict(color=C["muted"], size=10), row=r, col=c)
+            if allv:
+                tv, tt = time_ticks(pd.concat(allv))
+                fp_.update_yaxes(tickvals=tv, ticktext=tt, autorange="reversed", row=r, col=c)
+            fp_.update_xaxes(tickformat="%b %Y", row=r, col=c)
+        fp_.update_layout(hovermode="closest", margin=dict(l=20, r=25, t=90, b=50),
+                          legend=dict(y=1.08))
+        fp_.update_annotations(font=dict(size=13, color=C["txt"]))
+        show(fp_, 620)
+        st.caption(
+            "💡 Axe inversé : **plus la courbe monte, plus le chrono baisse**. "
+            "**Prédicteur Garmin** = les temps affichés par ta montre (fichier "
+            "`RunRacePredictions_*.json` de l'export ou synchro). "
+            "**VDOT** = ta VO2max convertie en chronos via les tables de Jack Daniels. "
+            f"**Riegel** = T₂ = T₁ × (D₂/D₁)^{RIEGEL_K}, à partir de ta meilleure performance "
+            "(≥ 3 km) des 90 jours précédents. Ces deux dernières supposent un entraînement "
+            "spécifique : le semi et surtout le marathon sont souvent optimistes sans sorties "
+            "longues régulières. La ligne pointillée blanche = ton record actuel.")
+
+
 # ==========================================================
 # TAB 3 · CHARGE & VOLUME
 # ==========================================================
